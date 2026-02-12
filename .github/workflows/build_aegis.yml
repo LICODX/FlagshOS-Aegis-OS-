@@ -1,0 +1,154 @@
+name: Build Aegis OS (ARM64 Secure Kernel)
+
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - name: 1. Install ARM64 Cross-Compiler
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+    - name: 2. Auto-Write ARM64 Assembly (Boot)
+      run: |
+        # Bootloader ARM sangat berbeda dengan x86.
+        # Kita harus mengatur CPU core dan pindah ke C.
+        cat << 'EOF' > boot.S
+        .global _start
+        _start:
+            /* Baca ID CPU Core */
+            mrs x0, mpidr_el1
+            and x0, x0, #0xFF
+            /* Jika bukan Core 0, suruh tidur (wfe) */
+            cbz x0, master_core
+        halt:
+            wfe
+            b halt
+            
+        master_core:
+            /* Siapkan Stack Pointer untuk bahasa C */
+            ldr x0, =stack_top
+            mov sp, x0
+            
+            /* Lompat ke Kernel C kita */
+            bl kernel_main
+            b halt
+            
+        .section .bss
+        .align 16
+        stack_bottom:
+        .skip 16384 /* Stack 16KB */
+        stack_top:
+        EOF
+
+    - name: 3. Auto-Write C Kernel (Flux Security Concept)
+      run: |
+        cat << 'EOF' > kernel.c
+        #include <stdint.h>
+        #include <stdbool.h>
+
+        /* =========================================================
+         * 1. HARDWARE LAYER: UART (Serial Console) untuk ARM QEMU 'virt'
+         * Alamat MMIO standar untuk output teks di ARM.
+         * ========================================================= */
+        volatile uint32_t* const UART0 = (uint32_t*)0x09000000;
+
+        void print_char(char c) {
+            *UART0 = c; // Tulis langsung ke memori perangkat keras
+        }
+
+        void print(const char* str) {
+            while (*str) {
+                print_char(*str++);
+            }
+        }
+
+        /* =========================================================
+         * 2. SECURITY LAYER: CAPABILITIES (iOS-like Sandboxing)
+         * Konsep: Aplikasi tidak boleh mengakses memori kecuali 
+         * mereka memiliki "Token Capability" yang benar.
+         * ========================================================= */
+        typedef struct {
+            uint64_t id;          // ID Token
+            uint64_t permissions; // 1=Read, 2=Write, 3=R/W
+            uint64_t start_addr;  // Batas bawah memori
+            uint64_t end_addr;    // Batas atas memori
+        } CapabilityToken;
+
+        // Simulasi Aplikasi (Ruang User) mencoba menulis sesuatu
+        bool secure_write(CapabilityToken* token, uint64_t target_addr, const char* data) {
+            if (target_addr >= token->start_addr && target_addr <= token->end_addr) {
+                if (token->permissions & 2) {
+                    // Validasi Sukses: Izinkan Write (di sini kita cetak pesannya)
+                    print("[AEGIS SECURE-IO] Data Written: ");
+                    print(data);
+                    print("\n");
+                    return true;
+                }
+            }
+            // Pelanggaran Keamanan!
+            print("[AEGIS PANIC] Security Violation! Invalid Capability Token.\n");
+            return false;
+        }
+
+        /* =========================================================
+         * 3. KERNEL ENTRY POINT
+         * ========================================================= */
+        void kernel_main() {
+            print("\n================================================\n");
+            print(" AEGIS OS - ARM64 SECURE MICROKERNEL\n");
+            print("================================================\n");
+            print("[System] Booting on ARMv8-A Architecture...\n");
+            print("[System] CPU Core 0 Initialized.\n");
+            print("[System] Security Module: Capability-Based Access Control (Active)\n\n");
+
+            // Skenario 1: Driver resmi (Punya Token Valid)
+            print("--> Test 1: Trusted Driver Execution\n");
+            CapabilityToken gpu_driver_token = { .id = 1, .permissions = 3, .start_addr = 0x1000, .end_addr = 0x5000 };
+            secure_write(&gpu_driver_token, 0x2000, "Initializing Graphics Display");
+
+            // Skenario 2: Virus/Malware mencoba mengakses memori sistem (Akses Ditolak)
+            print("\n--> Test 2: Malicious App Execution\n");
+            CapabilityToken malware_token = { .id = 99, .permissions = 1, .start_addr = 0x8000, .end_addr = 0x9000 };
+            secure_write(&malware_token, 0x2000, "Stealing User Passwords");
+
+            print("\n[System] Aegis OS Execution Finished. Halting CPU.\n");
+            
+            while(1) {
+                __asm__ volatile ("wfe"); // Wait For Event (Hemat Baterai ala ARM)
+            }
+        }
+        EOF
+
+    - name: 4. Auto-Write Linker Script
+      run: |
+        cat << 'EOF' > linker.ld
+        ENTRY(_start)
+        SECTIONS {
+            /* Alamat load standar untuk QEMU ARM 'virt' board */
+            . = 0x40000000;
+            .text : { *(.text) }
+            .rodata : { *(.rodata) }
+            .data : { *(.data) }
+            .bss : {
+                *(.bss)
+                *(COMMON)
+            }
+        }
+        EOF
+
+    - name: 5. Compile ARM64 Kernel
+      run: |
+        # Menggunakan Cross-Compiler khusus ARM64
+        aarch64-linux-gnu-gcc -nostdlib -ffreestanding -O2 -T linker.ld boot.S kernel.c -o aegis_kernel.elf
+        
+        # Ubah format ELF menjadi Raw Binary murni
+        aarch64-linux-gnu-objcopy -O binary aegis_kernel.elf aegis_kernel.bin
+
+    - name: 6. Upload Kernel Output
+      uses: actions/upload-artifact@v4
+      with:
+        name: Aegis_ARM64_Kernel
+        path: aegis_kernel.bin
